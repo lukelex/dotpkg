@@ -353,7 +353,7 @@ func readTar(reader *tar.Reader) (map[string]archiveEntry, error) {
 		if header.FileInfo().IsDir() {
 			continue
 		}
-		if header.Typeflag != tar.TypeReg && header.Typeflag != tar.TypeRegA {
+		if header.Typeflag != tar.TypeReg {
 			return nil, fmt.Errorf("archive contains a non-regular file: %s", name)
 		}
 		if _, duplicate := entries[name]; duplicate {
