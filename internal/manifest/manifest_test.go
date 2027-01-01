@@ -305,6 +305,45 @@ profiles:
 	}
 }
 
+func TestGitHubDirectoryMappings(t *testing.T) {
+	base := githubManifest("ref: v1.0.0\nsha256: " + strings.Repeat("a", 64))
+	dirOnly := strings.Replace(base, "files:", "directories:", 1)
+	for _, tc := range []struct {
+		name, yaml string
+		valid      bool
+	}{
+		{"directory only", dirOnly, true},
+		{"mixed", base + "        directories: [{source: share/hunk, target: $HOME/share/hunk}]\n", true},
+		{"empty list", base + "        directories: []\n", false},
+		{"missing target", base + "        directories: [{source: share/hunk}]\n", false},
+		{"traversal", strings.Replace(dirOnly, "source: bin/", "source: ../", 1), false},
+		{"outside home", strings.Replace(dirOnly, "$HOME", "/opt", 1), false},
+		{"duplicate", base + "        directories: [{source: share, target: $HOME/.local/bin/hunk-pager}]\n", false},
+		{"overlap", base + "        directories: [{source: share, target: $HOME/.local}]\n", false},
+		{"nested directories", base + "        directories: [{source: a, target: $HOME/assets}, {source: b, target: $HOME/assets/b}]\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "manifest.yaml")
+			if err := os.WriteFile(path, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			m, err := Load(path, "")
+			if !tc.valid {
+				if err == nil {
+					t.Fatal("expected invalid directory mapping")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if spec, ok := m.GitHub("hunk"); !ok || len(spec.Directories) != 1 {
+				t.Fatalf("GitHub spec = %#v", spec)
+			}
+		})
+	}
+}
+
 func TestGitHubValidationRejectsFloatingUnsafeAndIncompleteMetadata(t *testing.T) {
 	for name, contents := range map[string]string{
 		"floating-ref": githubManifest(`ref: main

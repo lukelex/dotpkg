@@ -35,9 +35,10 @@ type RemoteBundle struct {
 
 // GitHubFile records a file installed from a GitHub release.
 type GitHubFile struct {
-	Source string
-	Target string
-	Digest string
+	Source    string
+	Target    string
+	Digest    string
+	Directory string
 }
 
 // GitHubArtifact records a managed GitHub release artifact.
@@ -323,6 +324,12 @@ func validate(data map[string]any) error {
 						return fmt.Errorf("managed.github.%s.files[%d].%s must be a non-empty string", name, index, field)
 					}
 				}
+				if value, exists := fields["directory"]; exists {
+					dir, ok := value.(string)
+					if !ok || dir == "" || !strings.HasPrefix(fields["source"].(string), dir+"/") {
+						return fmt.Errorf("managed.github.%s.files[%d].directory must contain the source", name, index)
+					}
+				}
 			}
 		}
 	}
@@ -546,8 +553,9 @@ func (s *State) GitHubArtifacts() map[string]GitHubArtifact {
 			source, sourceOK := file["source"].(string)
 			target, targetOK := file["target"].(string)
 			digest, digestOK := file["digest"].(string)
+			directory, _ := file["directory"].(string)
 			if sourceOK && targetOK && digestOK {
-				artifact.Files = append(artifact.Files, GitHubFile{Source: source, Target: target, Digest: digest})
+				artifact.Files = append(artifact.Files, GitHubFile{Source: source, Target: target, Digest: digest, Directory: directory})
 			}
 		}
 		result[name] = artifact
@@ -567,7 +575,11 @@ func (s *State) SetGitHubArtifacts(artifacts map[string]GitHubArtifact) {
 			if file.Source == "" || file.Target == "" || file.Digest == "" {
 				continue
 			}
-			files = append(files, map[string]any{"source": file.Source, "target": file.Target, "digest": file.Digest})
+			fields := map[string]any{"source": file.Source, "target": file.Target, "digest": file.Digest}
+			if file.Directory != "" {
+				fields["directory"] = file.Directory
+			}
+			files = append(files, fields)
 		}
 		if len(files) > 0 {
 			values[name] = map[string]any{"repo": artifact.Repo, "ref": artifact.Ref, "archive": artifact.Archive, "sha256": artifact.Sha256, "files": files}

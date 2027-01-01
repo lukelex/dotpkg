@@ -26,10 +26,12 @@ func Sync(ctx context.Context, options Options, system backend.Backend) error {
 
 // Recover replays the recovery journal after an interrupted sync.
 func Recover(ctx context.Context, options Options, system backend.Backend) error {
-	normalized, err := options.normalize()
-	if err != nil {
-		return err
-	}
+	return WithLock(options, func(normalized Options) error {
+		return recoverLocked(ctx, normalized, system)
+	})
+}
+
+func recoverLocked(ctx context.Context, normalized Options, system backend.Backend) error {
 	journal, err := recovery.Load(normalized.StatePath)
 	if errors.Is(err, os.ErrNotExist) {
 		fmt.Fprintln(normalized.Output, "recovery: no pending package transaction")
@@ -37,6 +39,10 @@ func Recover(ctx context.Context, options Options, system backend.Backend) error
 	}
 	if err != nil {
 		return err
+	}
+	if normalized.DryRun {
+		fmt.Fprintln(normalized.Output, "recovery: journal found; dry run")
+		return nil
 	}
 	if journal.Completed {
 		return recovery.Clear(normalized.StatePath)
@@ -60,6 +66,24 @@ func Recover(ctx context.Context, options Options, system backend.Backend) error
 	}
 	if err := rollback(ctx, system, appSystem, githubSystem, journal); err != nil {
 		return fmt.Errorf("recovery failed; journal retained: %w", err)
+	}
+	// A sync may have persisted the replacement file list before interruption.
+	if len(journal.GitHub.Installed)+len(journal.GitHub.Removed) > 0 {
+		s, err := state.Load(normalized.StatePath)
+		if err != nil {
+			return err
+		}
+		artifacts := s.GitHubArtifacts()
+		for _, installed := range journal.GitHub.Installed {
+			delete(artifacts, installed.Name)
+		}
+		for _, previous := range journal.GitHub.Removed {
+			artifacts[previous.Name] = stateGitHubArtifact(githubRecordFromRecovery(previous))
+		}
+		s.SetGitHubArtifacts(artifacts)
+		if err := s.Write(); err != nil {
+			return err
+		}
 	}
 	return recovery.Clear(normalized.StatePath)
 }
@@ -234,17 +258,24 @@ func syncLocked(ctx context.Context, options Options, system backend.Backend) er
 		if record, ok := githubPlan.Previous[name]; ok {
 			previousRecord := record
 			previous = &previousRecord
-			journal.GitHub.Removed = append(journal.GitHub.Removed, recoveryGitHubRecord(record))
 		}
-		record, installErr := githubSystem.Install(ctx, githubPlan.Specs[name], githubPlan.Artifacts[name], previous)
+		beforeWrite := func(record githubsource.Record) error {
+			next := journal
+			if previous != nil {
+				next.GitHub.Removed = append(next.GitHub.Removed, recoveryGitHubRecord(*previous))
+			}
+			next.GitHub.Installed = append(next.GitHub.Installed, recoveryGitHubRecord(record))
+			if err := next.Write(); err != nil {
+				return err
+			}
+			journal = next
+			return nil
+		}
+		record, installErr := githubSystem.Install(ctx, githubPlan.Specs[name], githubPlan.Artifacts[name], previous, beforeWrite)
 		if installErr != nil {
 			return packageFailure(ctx, installErr, system, appSystem, githubSystem, journal, s, oldState, oldPackages, oldOrigins)
 		}
 		githubPlan.Records[name] = record
-		journal.GitHub.Installed = append(journal.GitHub.Installed, recoveryGitHubRecord(record))
-		if err := journal.Write(); err != nil {
-			return packageFailure(ctx, err, system, appSystem, githubSystem, journal, s, oldState, oldPackages, oldOrigins)
-		}
 		if previous != nil {
 			stale := staleGitHubFiles(*previous, record)
 			if len(stale.Files) > 0 {
@@ -363,7 +394,7 @@ func appImageRecordFromRecovery(record recovery.AppImage) appimage.Record {
 func recoveryGitHubRecord(record githubsource.Record) recovery.GitHubArtifact {
 	result := recovery.GitHubArtifact{Name: record.Name, Repo: record.Repo, Ref: record.Ref, Archive: record.Archive, Sha256: record.Sha256, Files: make([]recovery.GitHubFile, 0, len(record.Files))}
 	for _, file := range record.Files {
-		result.Files = append(result.Files, recovery.GitHubFile{Source: file.Source, Target: file.Target, Digest: file.Digest})
+		result.Files = append(result.Files, recovery.GitHubFile(file))
 	}
 	return result
 }
@@ -371,7 +402,7 @@ func recoveryGitHubRecord(record githubsource.Record) recovery.GitHubArtifact {
 func githubRecordFromRecovery(record recovery.GitHubArtifact) githubsource.Record {
 	result := githubsource.Record{Name: record.Name, Repo: record.Repo, Ref: record.Ref, Archive: record.Archive, Sha256: record.Sha256, Files: make([]githubsource.InstalledFile, 0, len(record.Files))}
 	for _, file := range record.Files {
-		result.Files = append(result.Files, githubsource.InstalledFile{Source: file.Source, Target: file.Target, Digest: file.Digest})
+		result.Files = append(result.Files, githubsource.InstalledFile(file))
 	}
 	return result
 }
@@ -458,25 +489,32 @@ func rollback(ctx context.Context, system backend.Backend, appSystem appimage.Sy
 		}
 	}
 	if githubSystem != nil {
-		for _, record := range journal.GitHub.Installed {
-			githubRecord := githubRecordFromRecovery(record)
-			present, err := githubSystem.Installed(ctx, githubRecord)
-			if err == nil && present {
-				err = githubSystem.Remove(ctx, githubRecord)
+		previous := make(map[string]githubsource.InstalledFile)
+		for _, record := range journal.GitHub.Removed {
+			for _, file := range record.Files {
+				previous[file.Target] = githubsource.InstalledFile(file)
 			}
-			if err != nil {
+		}
+		for _, record := range journal.GitHub.Installed {
+			if err := undoGitHubInstall(ctx, githubSystem, githubRecordFromRecovery(record), previous); err != nil {
 				errorsFound = append(errorsFound, fmt.Sprintf("remove newly installed GitHub artifact %s: %v", record.Name, err))
 			}
 		}
 		for _, record := range journal.GitHub.Removed {
 			githubRecord := githubRecordFromRecovery(record)
+			if present, err := githubSystem.Installed(ctx, githubRecord); err != nil {
+				errorsFound = append(errorsFound, fmt.Sprintf("check GitHub artifact %s: %v", record.Name, err))
+				continue
+			} else if present {
+				continue
+			}
 			spec := githubsource.Spec{Name: githubRecord.Name, Repo: githubRecord.Repo, Ref: githubRecord.Ref, Archive: githubRecord.Archive, Sha256: githubRecord.Sha256}
 			for _, file := range githubRecord.Files {
 				spec.Files = append(spec.Files, githubsource.File{Source: file.Source, Target: file.Target})
 			}
 			artifact, resolveErr := githubSystem.Resolve(ctx, spec)
 			if resolveErr == nil {
-				_, resolveErr = githubSystem.Install(ctx, spec, artifact, &githubRecord)
+				_, resolveErr = githubSystem.Install(ctx, spec, artifact, &githubRecord, nil)
 			}
 			if resolveErr != nil {
 				errorsFound = append(errorsFound, fmt.Sprintf("restore GitHub artifact %s: %v", record.Name, resolveErr))
@@ -487,6 +525,29 @@ func rollback(ctx context.Context, system backend.Backend, appSystem appimage.Sy
 		return errors.New(strings.Join(errorsFound, "; "))
 	}
 	return nil
+}
+
+// The journal precedes the first write. A partially applied update can still
+// have files from the prior release, which must survive the removal pass.
+func undoGitHubInstall(ctx context.Context, system githubsource.System, record githubsource.Record, previous map[string]githubsource.InstalledFile) error {
+	remove := record
+	remove.Files = nil
+	for _, file := range record.Files {
+		if old, ok := previous[file.Target]; ok {
+			probe := record
+			probe.Files = []githubsource.InstalledFile{old}
+			if intact, err := system.Installed(ctx, probe); err != nil {
+				return err
+			} else if intact {
+				continue
+			}
+		}
+		remove.Files = append(remove.Files, file)
+	}
+	if len(remove.Files) == 0 {
+		return nil
+	}
+	return system.Remove(ctx, remove)
 }
 
 func appImageBackend(options Options) (appimage.System, error) {
@@ -509,7 +570,7 @@ func staleGitHubFiles(previous, current githubsource.Record) githubsource.Record
 		currentTargets[file.Target] = struct{}{}
 	}
 	stale := previous
-	stale.Files = stale.Files[:0]
+	stale.Files = nil
 	for _, file := range previous.Files {
 		if _, retained := currentTargets[file.Target]; !retained {
 			stale.Files = append(stale.Files, file)

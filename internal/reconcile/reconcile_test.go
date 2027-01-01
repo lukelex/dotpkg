@@ -657,16 +657,21 @@ func (f *fakeGitHub) Installed(_ context.Context, record githubsource.Record) (b
 	return f.installed != nil && f.installed[record.Name], nil
 }
 
-func (f *fakeGitHub) Install(_ context.Context, spec githubsource.Spec, artifact githubsource.Artifact, _ *githubsource.Record) (githubsource.Record, error) {
+func (f *fakeGitHub) Install(_ context.Context, spec githubsource.Spec, artifact githubsource.Artifact, _ *githubsource.Record, beforeWrite func(githubsource.Record) error) (githubsource.Record, error) {
 	if f.installed == nil {
 		f.installed = map[string]bool{}
 	}
-	f.installs++
-	f.installed[spec.Name] = true
 	record := githubsource.Record{Name: spec.Name, Repo: artifact.Repo, Ref: artifact.Ref, Archive: artifact.Archive, Sha256: artifact.Sha256}
 	for _, file := range spec.Files {
 		record.Files = append(record.Files, githubsource.InstalledFile{Source: file.Source, Target: file.Target, Digest: strings.Repeat("b", 64)})
 	}
+	if beforeWrite != nil {
+		if err := beforeWrite(record); err != nil {
+			return githubsource.Record{}, err
+		}
+	}
+	f.installs++
+	f.installed[spec.Name] = true
 	return record, nil
 }
 

@@ -40,7 +40,7 @@ func TestInstallUpdateAndRemovePinnedSourceArchive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	record, err := client.Install(context.Background(), spec, artifact, nil)
+	record, err := client.Install(context.Background(), spec, artifact, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,17 +67,17 @@ func TestInstallRejectsChecksumTraversalAndSymlinks(t *testing.T) {
 	client.HomeDir = t.TempDir()
 	client.HTTP = server.Client()
 	spec := Spec{Name: "tool", Repo: "acme/tool", Ref: "0123456789abcdef", Archive: "source", Sha256: strings.Repeat("a", 64), Files: []File{{Source: "bin/tool", Target: "$HOME/.local/bin/tool"}}}
-	_, err := client.Install(context.Background(), spec, Artifact{Address: server.URL, Sha256: spec.Sha256}, nil)
+	_, err := client.Install(context.Background(), spec, Artifact{Address: server.URL, Sha256: spec.Sha256}, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "digest mismatch") {
 		t.Fatalf("checksum error = %v", err)
 	}
 	traversal := tarGzip(t, map[string]tarFile{"../outside": {contents: []byte("bad"), mode: 0o644}})
-	_, err = readArchive(writeArchive(t, traversal), spec.Files)
+	_, err = readArchive(writeArchive(t, traversal))
 	if err == nil || !strings.Contains(err.Error(), "traversal") {
 		t.Fatalf("traversal error = %v", err)
 	}
 	symlink := tarGzip(t, map[string]tarFile{"root/bin/tool": {link: "../../outside"}})
-	_, err = readArchive(writeArchive(t, symlink), spec.Files)
+	_, err = readArchive(writeArchive(t, symlink))
 	if err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Fatalf("symlink error = %v", err)
 	}
@@ -90,11 +90,7 @@ func TestReadTarIgnoresPAXMetadataWhenSelectingArchiveRoot(t *testing.T) {
 		"hunk-4845407/bin/git-hunk":               {contents: []byte("git-hunk"), mode: 0o755},
 		"hunk-4845407/share/hunk/delta.gitconfig": {contents: []byte("[delta]"), mode: 0o644},
 	})
-	entries, err := readArchive(writeArchive(t, archive), []File{
-		{Source: "bin/hunk-pager"},
-		{Source: "bin/git-hunk"},
-		{Source: "share/hunk/delta.gitconfig"},
-	})
+	entries, err := readArchive(writeArchive(t, archive))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +110,7 @@ func TestReadTarRejectsGenuinelyMultipleRoots(t *testing.T) {
 		"first/bin/tool":  {contents: []byte("first"), mode: 0o755},
 		"second/bin/tool": {contents: []byte("second"), mode: 0o755},
 	})
-	_, err := readArchive(writeArchive(t, archive), []File{{Source: "bin/tool"}})
+	_, err := readArchive(writeArchive(t, archive))
 	if err == nil || !strings.Contains(err.Error(), "one top-level directory") {
 		t.Fatalf("multiple root error = %v", err)
 	}
@@ -134,23 +130,111 @@ func TestInstallRefusesUnmanagedAndModifiedTargets(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, ".local", "bin", "tool"), []byte("user"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	_, err := client.Install(context.Background(), spec, Artifact{Address: server.URL, Sha256: spec.Sha256}, nil)
+	_, err := client.Install(context.Background(), spec, Artifact{Address: server.URL, Sha256: spec.Sha256}, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "unmanaged") {
 		t.Fatalf("unmanaged overwrite error = %v", err)
 	}
 	if err := os.Remove(filepath.Join(home, ".local", "bin", "tool")); err != nil {
 		t.Fatal(err)
 	}
-	record, err := client.Install(context.Background(), spec, Artifact{Address: server.URL, Sha256: spec.Sha256}, nil)
+	record, err := client.Install(context.Background(), spec, Artifact{Address: server.URL, Sha256: spec.Sha256}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(home, ".local", "bin", "tool"), []byte("changed"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	_, err = client.Install(context.Background(), spec, Artifact{Address: server.URL, Sha256: spec.Sha256}, &record)
+	_, err = client.Install(context.Background(), spec, Artifact{Address: server.URL, Sha256: spec.Sha256}, &record, nil)
 	if err == nil || !strings.Contains(err.Error(), "modified") {
 		t.Fatalf("modified update error = %v", err)
+	}
+}
+
+func TestDirectoryMappingPreflight(t *testing.T) {
+	archive := tarGzip(t, map[string]tarFile{
+		"root/share/item":                {contents: []byte("file"), mode: 0o644},
+		"root/share/plugins/nested/tool": {contents: []byte("tool"), mode: 0o755},
+		"root/share-other/ignored":       {contents: []byte("ignore"), mode: 0o644},
+	})
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(archive) }))
+	defer server.Close()
+	client := New()
+	client.HomeDir, client.HTTP, client.GitHubBase = t.TempDir(), server.Client(), server.URL
+	spec := Spec{
+		Name: "app", Repo: "acme/app", Ref: "v1", Archive: "source", Sha256: digest(archive),
+		Directories: []File{{Source: "share", Target: "$HOME/assets"}},
+	}
+	artifact, err := client.Resolve(t.Context(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assets := filepath.Join(client.HomeDir, "assets")
+	if err := os.Mkdir(assets, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	plugins := filepath.Join(assets, "plugins")
+	outside := t.TempDir()
+	if err := os.Symlink(outside, plugins); err != nil {
+		t.Fatal(err)
+	}
+	reject := func() {
+		t.Helper()
+		if _, err := client.Install(t.Context(), spec, artifact, nil, nil); err == nil {
+			t.Fatal("expected installation to be rejected")
+		}
+		for _, name := range []string{filepath.Join(assets, "item"), filepath.Join(outside, "nested")} {
+			if _, err := os.Stat(name); !os.IsNotExist(err) {
+				t.Fatalf("unexpected write to %s: %v", name, err)
+			}
+		}
+	}
+	reject()
+	if err := os.Remove(plugins); err != nil {
+		t.Fatal(err)
+	}
+	spec.Directories[0].Source = "share/item"
+	reject()
+	spec.Directories[0].Source = "shar"
+	reject()
+	spec.Directories[0].Source = "share"
+	if err := os.MkdirAll(filepath.Join(plugins, "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tool := filepath.Join(plugins, "nested/tool")
+	if err := os.WriteFile(tool, []byte("user"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reject()
+	if err := os.Remove(tool); err != nil {
+		t.Fatal(err)
+	}
+	record, err := client.Install(t.Context(), spec, artifact, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(record.Files) != 2 || record.Files[1].Target != tool || record.Files[1].Directory != "share" {
+		t.Fatalf("installed files = %#v", record.Files)
+	}
+	if info, err := os.Stat(tool); err != nil || info.Mode().Perm() != 0o755 {
+		t.Fatalf("tool = %v, error = %v", info, err)
+	}
+	if err := os.WriteFile(tool, []byte("edited"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Remove(t.Context(), record); err == nil {
+		t.Fatal("removed a modified directory")
+	}
+	if _, err := os.Stat(filepath.Join(assets, "item")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRejectAmbiguousArchiveMembers(t *testing.T) {
+	for _, name := range []string{"root/assets/..", "root/assets/./file", "root/assets//file", "root/assets/file/child", `root/assets\file`} {
+		archive := tarGzip(t, map[string]tarFile{"root/assets/file": {}, name: {}})
+		if _, err := readArchive(writeArchive(t, archive)); err == nil {
+			t.Errorf("accepted archive member %s", name)
+		}
 	}
 }
 

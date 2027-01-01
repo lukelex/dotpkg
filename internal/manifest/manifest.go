@@ -168,7 +168,7 @@ func validatePackageSection(value any, path string) error {
 }
 
 func isMetadataMapping(value map[string]any) bool {
-	for _, key := range []string{"source", "address", "target", "repo", "ref", "archive", "files", "groups", "configs", "services", "install"} {
+	for _, key := range []string{"source", "address", "target", "repo", "ref", "archive", "files", "directories", "groups", "configs", "services", "install"} {
 		if _, ok := value[key]; ok {
 			return true
 		}
@@ -229,8 +229,8 @@ func validatePackageValue(value any, path string) error {
 			if err := validateSha256(child, fieldPath); err != nil {
 				return err
 			}
-		case "files":
-			if err := validateGitHubFiles(child, fieldPath); err != nil {
+		case "files", "directories":
+			if err := validateGitHubMappings(child, fieldPath); err != nil {
 				return err
 			}
 		}
@@ -278,9 +278,24 @@ func validateGitHubPackage(mapping map[string]any, path string) error {
 	if _, ok := mapping["sha256"]; !ok {
 		return fmt.Errorf("%s.sha256 is required for GitHub packages", path)
 	}
-	files, ok := mapping["files"].([]any)
-	if !ok || len(files) == 0 {
-		return fmt.Errorf("%s.files must be a non-empty list", path)
+	files := githubMappings(mapping["files"])
+	dirs := githubMappings(mapping["directories"])
+	if len(files)+len(dirs) == 0 {
+		return fmt.Errorf("%s requires files or directories", path)
+	}
+	targets := make(map[string]bool)
+	for _, item := range append(files, dirs...) {
+		if targets[item.Target] {
+			return fmt.Errorf("%s: duplicate GitHub target %s", path, item.Target)
+		}
+		targets[item.Target] = true
+	}
+	for target := range targets {
+		for parent := filepath.Dir(target); parent != "." && parent != "/"; parent = filepath.Dir(parent) {
+			if targets[parent] {
+				return fmt.Errorf("%s: overlapping GitHub targets %s and %s", path, parent, target)
+			}
+		}
 	}
 	return nil
 }
@@ -318,12 +333,11 @@ func floatingGitHubRef(ref string) bool {
 	return false
 }
 
-func validateGitHubFiles(value any, path string) error {
+func validateGitHubMappings(value any, path string) error {
 	items, ok := value.([]any)
 	if !ok || len(items) == 0 {
 		return fmt.Errorf("%s must be a non-empty list", path)
 	}
-	targets := make(map[string]struct{}, len(items))
 	for index, item := range items {
 		itemPath := fmt.Sprintf("%s[%d]", path, index)
 		mapping, ok := item.(map[string]any)
@@ -343,16 +357,12 @@ func validateGitHubFiles(value any, path string) error {
 		if !safeGitHubTarget(target) {
 			return fmt.Errorf("%s.target must be a safe path inside $HOME", itemPath)
 		}
-		if _, duplicate := targets[target]; duplicate {
-			return fmt.Errorf("%s.target is duplicated: %s", itemPath, target)
-		}
-		targets[target] = struct{}{}
 	}
 	return nil
 }
 
 func safeGitHubTarget(value string) bool {
-	if !strings.HasPrefix(value, "$HOME/") {
+	if !strings.HasPrefix(value, "$HOME/") || strings.ContainsRune(value, 0) {
 		return false
 	}
 	for _, part := range strings.Split(strings.TrimPrefix(value, "$HOME/"), "/") {
@@ -364,8 +374,7 @@ func safeGitHubTarget(value string) bool {
 }
 
 func safeArchivePath(value string) bool {
-	value = strings.ReplaceAll(value, "\\", "/")
-	if value == "" || strings.HasPrefix(value, "/") {
+	if value == "" || strings.HasPrefix(value, "/") || strings.ContainsAny(value, "\\\x00") {
 		return false
 	}
 	for _, part := range strings.Split(value, "/") {
@@ -743,7 +752,7 @@ type AppImageSpec struct {
 	Sha256  string
 }
 
-// GitHubFile maps one regular file in a GitHub archive to a user-owned target.
+// GitHubFile maps an archive path to a user-owned target.
 type GitHubFile struct {
 	Source string
 	Target string
@@ -751,12 +760,25 @@ type GitHubFile struct {
 
 // GitHubSpec describes a pinned GitHub archive or release asset.
 type GitHubSpec struct {
-	Name    string
-	Repo    string
-	Ref     string
-	Archive string
-	Sha256  string
-	Files   []GitHubFile
+	Name        string
+	Repo        string
+	Ref         string
+	Archive     string
+	Sha256      string
+	Files       []GitHubFile
+	Directories []GitHubFile
+}
+
+func githubMappings(value any) []GitHubFile {
+	items, _ := value.([]any)
+	var result []GitHubFile
+	for _, item := range items {
+		mapping, _ := item.(map[string]any)
+		source, _ := mapping["source"].(string)
+		target, _ := mapping["target"].(string)
+		result = append(result, GitHubFile{Source: source, Target: target})
+	}
+	return result
 }
 
 // GitHub returns a declared GitHub artifact.
@@ -780,17 +802,8 @@ func (m *Manifest) GitHub(name string) (GitHubSpec, bool) {
 					result.Ref, _ = metadata["ref"].(string)
 					result.Archive, _ = metadata["archive"].(string)
 					result.Sha256, _ = metadata["sha256"].(string)
-					for _, item := range metadata["files"].([]any) {
-						file, ok := item.(map[string]any)
-						if !ok {
-							continue
-						}
-						source, sourceOK := file["source"].(string)
-						target, targetOK := file["target"].(string)
-						if sourceOK && targetOK {
-							result.Files = append(result.Files, GitHubFile{Source: source, Target: target})
-						}
-					}
+					result.Files = githubMappings(metadata["files"])
+					result.Directories = githubMappings(metadata["directories"])
 					found = true
 				}
 			}

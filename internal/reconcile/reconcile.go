@@ -551,13 +551,16 @@ func githubSpec(spec manifest.GitHubSpec) githubsource.Spec {
 	for _, file := range spec.Files {
 		result.Files = append(result.Files, githubsource.File{Source: file.Source, Target: file.Target})
 	}
+	for _, dir := range spec.Directories {
+		result.Directories = append(result.Directories, githubsource.File{Source: dir.Source, Target: dir.Target})
+	}
 	return result
 }
 
 func stateGitHubRecord(name string, artifact state.GitHubArtifact) githubsource.Record {
 	record := githubsource.Record{Name: name, Repo: artifact.Repo, Ref: artifact.Ref, Archive: artifact.Archive, Sha256: artifact.Sha256, Files: make([]githubsource.InstalledFile, 0, len(artifact.Files))}
 	for _, file := range artifact.Files {
-		record.Files = append(record.Files, githubsource.InstalledFile{Source: file.Source, Target: file.Target, Digest: file.Digest})
+		record.Files = append(record.Files, githubsource.InstalledFile(file))
 	}
 	return record
 }
@@ -565,28 +568,44 @@ func stateGitHubRecord(name string, artifact state.GitHubArtifact) githubsource.
 func stateGitHubArtifact(record githubsource.Record) state.GitHubArtifact {
 	artifact := state.GitHubArtifact{Repo: record.Repo, Ref: record.Ref, Archive: record.Archive, Sha256: record.Sha256, Files: make([]state.GitHubFile, 0, len(record.Files))}
 	for _, file := range record.Files {
-		artifact.Files = append(artifact.Files, state.GitHubFile{Source: file.Source, Target: file.Target, Digest: file.Digest})
+		artifact.Files = append(artifact.Files, state.GitHubFile(file))
 	}
 	return artifact
 }
 
 func sameGitHubArtifact(previous githubsource.Record, artifact githubsource.Artifact, spec githubsource.Spec) bool {
-	if previous.Repo != artifact.Repo || previous.Ref != artifact.Ref || previous.Archive != artifact.Archive || previous.Sha256 != artifact.Sha256 || len(previous.Files) != len(spec.Files) {
+	if previous.Repo != artifact.Repo || previous.Ref != artifact.Ref || previous.Archive != artifact.Archive || previous.Sha256 != artifact.Sha256 {
 		return false
 	}
-	for _, file := range spec.Files {
-		found := false
-		for _, previousFile := range previous.Files {
-			if previousFile.Source == file.Source && sameGitHubTarget(previousFile.Target, file.Target) {
-				found = true
+	// A pinned archive is immutable. Compare the mappings that produced its
+	// files without downloading it again, even when the manifest is reordered.
+	matched := make(map[string]bool)
+	for _, file := range previous.Files {
+		mappings := spec.Files
+		source, target := file.Source, file.Target
+		if file.Directory != "" {
+			mappings = spec.Directories
+			source = file.Directory
+			relative, ok := strings.CutPrefix(file.Source, source+"/")
+			if !ok {
+				return false
+			}
+			target, ok = strings.CutSuffix(file.Target, "/"+relative)
+			if !ok {
+				return false
+			}
+		}
+		for _, mapping := range mappings {
+			if mapping.Source == source && sameGitHubTarget(target, mapping.Target) {
+				matched[target] = true
 				break
 			}
 		}
-		if !found {
+		if !matched[target] {
 			return false
 		}
 	}
-	return true
+	return len(matched) == len(spec.Files)+len(spec.Directories)
 }
 
 func sameGitHubTarget(previous, declared string) bool {

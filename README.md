@@ -188,9 +188,10 @@ over the manifest. Use `--manifest PATH` or `DOTPKG_MANIFEST=PATH` to select
 the manifest; resource paths resolve relative to its directory unless
 `--root PATH` is supplied.
 
-GitHub artifacts install only explicitly mapped regular files from a pinned
-source archive or release asset. They require a SHA-256 checksum, never run
-repository build scripts, and can target only paths below `$HOME`:
+GitHub artifacts install regular files from a pinned source archive or release
+asset. Declare `files`, `directories`, or both. Dotpkg verifies the required
+SHA-256 checksum and installs only below `$HOME`. It never runs repository
+build scripts:
 
 ```yaml
 hunk:
@@ -204,7 +205,22 @@ hunk:
       target: $HOME/.local/bin/hunk-pager
     - source: bin/git-hunk
       target: $HOME/.local/bin/git-hunk
+  directories:
+    - source: share/hunk
+      target: $HOME/.local/share/hunk
 ```
+
+Sources are relative to the archive's single top-level directory. Each
+directory mapping copies its contents recursively, preserving relative paths
+and file permissions. For example, `share/hunk/delta.gitconfig` lands at
+`$HOME/.local/share/hunk/delta.gitconfig`. A mapped directory must contain at
+least one regular file. Targets within a package must be distinct and cannot
+nest inside one another. Target paths must have no symlinked parents below
+`$HOME`.
+
+Dotpkg tracks each installed file separately. An upgrade removes obsolete
+managed files, and a repeat sync repairs missing files. Local edits block
+replacement or removal. Unrelated files and empty directories are left alone.
 
 `archive: source` downloads `https://github.com/<repo>/archive/<ref>.tar.gz`.
 Any other `archive` value is treated as a release-asset file name for the

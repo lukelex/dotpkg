@@ -38,9 +38,10 @@ type AppImages struct {
 
 // GitHubFile records a file installed from a GitHub release.
 type GitHubFile struct {
-	Source string `yaml:"source" json:"source"`
-	Target string `yaml:"target" json:"target"`
-	Digest string `yaml:"digest" json:"digest"`
+	Source    string `yaml:"source" json:"source"`
+	Target    string `yaml:"target" json:"target"`
+	Digest    string `yaml:"digest" json:"digest"`
+	Directory string `yaml:"directory,omitempty" json:"directory,omitempty"`
 }
 
 // GitHubArtifact records a managed GitHub release artifact.

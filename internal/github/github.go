@@ -1,4 +1,4 @@
-// Package github installs explicitly declared files from pinned GitHub archives.
+// Package github installs mapped files and directories from pinned GitHub archives.
 package github
 
 import (
@@ -16,12 +16,13 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 )
 
-// File describes a file supplied by a release.
+// File maps an archive path to a target under the user's home.
 type File struct {
 	Source string
 	Target string
@@ -29,12 +30,13 @@ type File struct {
 
 // Spec describes the pinned GitHub archive and files to install.
 type Spec struct {
-	Name    string
-	Repo    string
-	Ref     string
-	Archive string
-	Sha256  string
-	Files   []File
+	Name        string
+	Repo        string
+	Ref         string
+	Archive     string
+	Sha256      string
+	Files       []File
+	Directories []File
 }
 
 // Artifact describes an artifact supplied by a release.
@@ -48,9 +50,10 @@ type Artifact struct {
 
 // InstalledFile describes a file installed on the host.
 type InstalledFile struct {
-	Source string
-	Target string
-	Digest string
+	Source    string
+	Target    string
+	Digest    string
+	Directory string // Source directory of a recursive mapping, empty for explicit files.
 }
 
 // Record describes a managed installation.
@@ -67,7 +70,7 @@ type Record struct {
 type System interface {
 	Resolve(context.Context, Spec) (Artifact, error)
 	Installed(context.Context, Record) (bool, error)
-	Install(context.Context, Spec, Artifact, *Record) (Record, error)
+	Install(context.Context, Spec, Artifact, *Record, func(Record) error) (Record, error)
 	Remove(context.Context, Record) error
 }
 
@@ -107,6 +110,17 @@ func (c *Client) Resolve(_ context.Context, spec Spec) (Artifact, error) {
 
 // Installed reports whether the artifact is installed.
 func (c *Client) Installed(_ context.Context, record Record) (bool, error) {
+	return c.checkFiles(record, false)
+}
+
+// During repair or rollback, some files may already be absent. Check every
+// remaining file before allowing any writes or removals.
+func (c *Client) checkUnmodified(record Record) error {
+	_, err := c.checkFiles(record, true)
+	return err
+}
+
+func (c *Client) checkFiles(record Record, allowMissing bool) (bool, error) {
 	if err := validateRecord(record); err != nil {
 		return false, err
 	}
@@ -116,27 +130,34 @@ func (c *Client) Installed(_ context.Context, record Record) (bool, error) {
 		}
 		info, err := os.Lstat(file.Target)
 		if os.IsNotExist(err) {
+			if allowMissing {
+				continue
+			}
 			return false, nil
 		}
 		if err != nil {
 			return false, fmt.Errorf("stat GitHub file %s: %w", file.Target, err)
 		}
-		if !info.Mode().IsRegular() {
-			return false, nil
+		if info.Mode().IsRegular() {
+			digest, err := fileDigest(file.Target)
+			if err != nil {
+				return false, err
+			}
+			if digest == file.Digest {
+				continue
+			}
 		}
-		digest, err := fileDigest(file.Target)
-		if err != nil {
-			return false, err
+		if allowMissing {
+			return false, fmt.Errorf("refusing to change modified GitHub file %s", file.Target)
 		}
-		if digest != file.Digest {
-			return false, nil
-		}
+		return false, nil
 	}
 	return true, nil
 }
 
-// Install installs the requested managed item.
-func (c *Client) Install(ctx context.Context, spec Spec, artifact Artifact, previous *Record) (Record, error) {
+// Install calls beforeWrite with the complete verified file list before changing
+// any target, so even an interrupted directory update can be recovered.
+func (c *Client) Install(ctx context.Context, spec Spec, artifact Artifact, previous *Record, beforeWrite func(Record) error) (Record, error) {
 	if err := validateSpec(spec); err != nil {
 		return Record{}, err
 	}
@@ -148,74 +169,56 @@ func (c *Client) Install(ctx context.Context, spec Spec, artifact Artifact, prev
 		return Record{}, err
 	}
 	defer os.Remove(archive)
-	extraction, err := os.MkdirTemp("", ".dotpkg-github-extract-*")
+	entries, err := readArchive(archive)
 	if err != nil {
-		return Record{}, fmt.Errorf("create GitHub extraction directory: %w", err)
+		return Record{}, fmt.Errorf("read GitHub artifact %s: %w", spec.Name, err)
 	}
-	defer os.RemoveAll(extraction)
-	selected, err := extractArchive(archive, extraction, spec.Files)
+	files, err := expandMappings(spec, entries, c.HomeDir)
 	if err != nil {
 		return Record{}, fmt.Errorf("extract GitHub artifact %s: %w", spec.Name, err)
 	}
-	if previous != nil {
-		present, err := c.Installed(ctx, *previous)
-		if err != nil {
-			return Record{}, err
-		}
-		if !present {
-			return Record{}, fmt.Errorf("refusing to update modified GitHub artifact %s", spec.Name)
-		}
-	}
 	previousTargets := make(map[string]struct{})
 	if previous != nil {
+		if err := c.checkUnmodified(*previous); err != nil {
+			return Record{}, err
+		}
 		for _, file := range previous.Files {
 			previousTargets[file.Target] = struct{}{}
 		}
 	}
-	for _, file := range spec.Files {
+	for i, file := range files {
 		if err := c.validateTarget(file.Target); err != nil {
 			return Record{}, err
 		}
-		target := expandHome(file.Target, c.HomeDir)
-		if _, err := os.Lstat(target); err == nil {
-			if _, managed := previousTargets[target]; !managed {
+		if _, err := os.Lstat(file.Target); err == nil {
+			if _, managed := previousTargets[file.Target]; !managed {
 				return Record{}, fmt.Errorf("refusing to overwrite unmanaged GitHub target: %s", file.Target)
 			}
 		} else if !os.IsNotExist(err) {
 			return Record{}, fmt.Errorf("stat GitHub target %s: %w", file.Target, err)
 		}
+		digest := sha256.Sum256(entries[file.Source].contents)
+		files[i].Digest = hex.EncodeToString(digest[:])
 	}
-	record := Record{Name: spec.Name, Repo: spec.Repo, Ref: spec.Ref, Archive: spec.Archive, Sha256: artifact.Sha256, Files: make([]InstalledFile, 0, len(spec.Files))}
-	for _, mapping := range spec.Files {
-		entry := selected[mapping.Source]
-		target := expandHome(mapping.Target, c.HomeDir)
-		if err := c.validateTarget(target); err != nil {
+	record := Record{Name: spec.Name, Repo: spec.Repo, Ref: spec.Ref, Archive: spec.Archive, Sha256: artifact.Sha256, Files: files}
+	if beforeWrite != nil {
+		if err := beforeWrite(record); err != nil {
 			return Record{}, err
 		}
-		if err := installFile(target, entry.contents, entry.mode); err != nil {
-			return Record{}, fmt.Errorf("install GitHub file %s: %w", mapping.Target, err)
-		}
-		digest := sha256.Sum256(entry.contents)
-		record.Files = append(record.Files, InstalledFile{Source: mapping.Source, Target: target, Digest: hex.EncodeToString(digest[:])})
 	}
-	sort.Slice(record.Files, func(i, j int) bool { return record.Files[i].Target < record.Files[j].Target })
+	for _, file := range files {
+		entry := entries[file.Source]
+		if err := installFile(file.Target, entry.contents, entry.mode); err != nil {
+			return Record{}, fmt.Errorf("install GitHub file %s: %w", file.Target, err)
+		}
+	}
 	return record, nil
 }
 
 // Remove removes the requested managed item.
-func (c *Client) Remove(ctx context.Context, record Record) error {
-	present, err := c.Installed(ctx, record)
-	if err != nil {
+func (c *Client) Remove(_ context.Context, record Record) error {
+	if err := c.checkUnmodified(record); err != nil {
 		return err
-	}
-	if !present {
-		for _, file := range record.Files {
-			if _, err := os.Lstat(file.Target); os.IsNotExist(err) {
-				continue
-			}
-			return fmt.Errorf("refusing to remove modified GitHub file %s", file.Target)
-		}
-		return nil
 	}
 	for _, file := range record.Files {
 		if err := os.Remove(file.Target); err != nil && !os.IsNotExist(err) {
@@ -265,12 +268,10 @@ func (c *Client) validateTarget(target string) error {
 	if c.HomeDir == "" {
 		return errors.New("cannot determine home directory for GitHub target")
 	}
-	target = expandHome(target, c.HomeDir)
-	home, err := filepath.Abs(c.HomeDir)
-	if err != nil {
-		return err
+	if !filepath.IsAbs(target) || filepath.Clean(target) != target {
+		return fmt.Errorf("invalid GitHub target: %s", target)
 	}
-	target, err = filepath.Abs(target)
+	home, err := filepath.Abs(c.HomeDir)
 	if err != nil {
 		return err
 	}
@@ -278,14 +279,20 @@ func (c *Client) validateTarget(target string) error {
 	if err != nil || relative == "." || relative == ".." || strings.HasPrefix(relative, ".."+string(os.PathSeparator)) {
 		return fmt.Errorf("GitHub target must be inside home directory: %s", target)
 	}
-	parent := filepath.Dir(target)
-	if resolved, resolveErr := filepath.EvalSymlinks(parent); resolveErr == nil {
-		resolvedHome, homeErr := filepath.EvalSymlinks(home)
-		if homeErr == nil {
-			resolvedRelative, relativeErr := filepath.Rel(resolvedHome, resolved)
-			if relativeErr != nil || resolvedRelative == ".." || strings.HasPrefix(resolvedRelative, ".."+string(os.PathSeparator)) {
-				return fmt.Errorf("GitHub target parent escapes home directory: %s", target)
-			}
+	// The immediate parent may not exist yet. Check each existing ancestor
+	// before MkdirAll can follow a symlink out of the mapped tree.
+	parent := home
+	for _, component := range strings.Split(filepath.Dir(relative), string(os.PathSeparator)) {
+		parent = filepath.Join(parent, component)
+		info, err := os.Lstat(parent)
+		if os.IsNotExist(err) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("GitHub target parent is not a real directory: %s", parent)
 		}
 	}
 	return nil
@@ -303,35 +310,13 @@ type archiveEntry struct {
 	mode     os.FileMode
 }
 
-func extractArchive(archive, destination string, requested []File) (map[string]archiveEntry, error) {
-	entries, err := readArchive(archive, requested)
-	if err != nil {
-		return nil, err
-	}
-	for source, entry := range entries {
-		output := filepath.Join(destination, filepath.FromSlash(source))
-		if err := os.MkdirAll(filepath.Dir(output), 0o700); err != nil {
-			return nil, err
-		}
-		if err := os.WriteFile(output, entry.contents, entry.mode.Perm()); err != nil {
-			return nil, err
-		}
-		contents, err := os.ReadFile(output)
-		if err != nil {
-			return nil, err
-		}
-		entries[source] = archiveEntry{contents: contents, mode: entry.mode}
-	}
-	return entries, nil
-}
-
-func readArchive(name string, requested []File) (map[string]archiveEntry, error) {
+func readArchive(name string) (map[string]archiveEntry, error) {
 	contents, err := os.ReadFile(name)
 	if err != nil {
 		return nil, err
 	}
 	if bytes.HasPrefix(contents, []byte("PK\x03\x04")) {
-		return readZip(name, requested)
+		return readZip(name)
 	}
 	reader := bytes.NewReader(contents)
 	if len(contents) >= 2 && contents[0] == 0x1f && contents[1] == 0x8b {
@@ -340,12 +325,12 @@ func readArchive(name string, requested []File) (map[string]archiveEntry, error)
 			return nil, err
 		}
 		defer gzipReader.Close()
-		return readTar(tar.NewReader(gzipReader), requested)
+		return readTar(tar.NewReader(gzipReader))
 	}
-	return readTar(tar.NewReader(reader), requested)
+	return readTar(tar.NewReader(reader))
 }
 
-func readTar(reader *tar.Reader, requested []File) (map[string]archiveEntry, error) {
+func readTar(reader *tar.Reader) (map[string]archiveEntry, error) {
 	entries := make(map[string]archiveEntry)
 	for {
 		header, err := reader.Next()
@@ -368,8 +353,11 @@ func readTar(reader *tar.Reader, requested []File) (map[string]archiveEntry, err
 		if header.FileInfo().IsDir() {
 			continue
 		}
-		if !header.FileInfo().Mode().IsRegular() {
+		if header.Typeflag != tar.TypeReg && header.Typeflag != tar.TypeRegA {
 			return nil, fmt.Errorf("archive contains a non-regular file: %s", name)
+		}
+		if _, duplicate := entries[name]; duplicate {
+			return nil, fmt.Errorf("duplicate archive file: %s", name)
 		}
 		body, err := io.ReadAll(reader)
 		if err != nil {
@@ -377,14 +365,14 @@ func readTar(reader *tar.Reader, requested []File) (map[string]archiveEntry, err
 		}
 		entries[name] = archiveEntry{contents: body, mode: header.FileInfo().Mode()}
 	}
-	return selectEntries(entries, requested)
+	return stripArchiveRoot(entries)
 }
 
 func tarMetadataHeader(typeflag byte) bool {
 	return typeflag == tar.TypeXGlobalHeader || typeflag == tar.TypeXHeader
 }
 
-func readZip(name string, requested []File) (map[string]archiveEntry, error) {
+func readZip(name string) (map[string]archiveEntry, error) {
 	reader, err := zip.OpenReader(name)
 	if err != nil {
 		return nil, err
@@ -406,6 +394,9 @@ func readZip(name string, requested []File) (map[string]archiveEntry, error) {
 		if !mode.IsRegular() {
 			return nil, fmt.Errorf("archive contains a non-regular file: %s", entryName)
 		}
+		if _, duplicate := entries[entryName]; duplicate {
+			return nil, fmt.Errorf("duplicate archive file: %s", entryName)
+		}
 		body, err := file.Open()
 		if err != nil {
 			return nil, err
@@ -420,7 +411,7 @@ func readZip(name string, requested []File) (map[string]archiveEntry, error) {
 		}
 		entries[entryName] = archiveEntry{contents: contents, mode: mode}
 	}
-	return selectEntries(entries, requested)
+	return stripArchiveRoot(entries)
 }
 
 func archiveName(value string) (string, error) {
@@ -428,34 +419,63 @@ func archiveName(value string) (string, error) {
 	if value == "" {
 		return "", errors.New("archive contains an empty path")
 	}
-	if path.IsAbs(value) || strings.HasPrefix(value, "../") || strings.Contains(value, "/../") || value == ".." {
+	if !safeRelativeFile(value) {
 		return "", fmt.Errorf("archive path traversal: %s", value)
 	}
 	return value, nil
 }
 
-func selectEntries(entries map[string]archiveEntry, requested []File) (map[string]archiveEntry, error) {
-	roots := make(map[string]struct{})
-	for name := range entries {
-		root, _, _ := strings.Cut(name, "/")
-		roots[root] = struct{}{}
-	}
-	if len(roots) != 1 {
-		return nil, errors.New("archive must contain one top-level directory")
-	}
+func stripArchiveRoot(entries map[string]archiveEntry) (map[string]archiveEntry, error) {
+	result := make(map[string]archiveEntry, len(entries))
 	var root string
-	for name := range roots {
-		root = name
-	}
-	result := make(map[string]archiveEntry, len(requested))
-	for _, mapping := range requested {
-		entry, ok := entries[root+"/"+mapping.Source]
-		if !ok {
-			return nil, fmt.Errorf("declared archive file is missing: %s", mapping.Source)
+	for name, entry := range entries {
+		first, source, ok := strings.Cut(name, "/")
+		if !ok || (root != "" && root != first) {
+			return nil, errors.New("archive must contain one top-level directory")
 		}
-		result[mapping.Source] = entry
+		root = first
+		result[source] = entry
+	}
+	for name := range result {
+		for parent := path.Dir(name); parent != "."; parent = path.Dir(parent) {
+			if _, file := result[parent]; file {
+				return nil, fmt.Errorf("archive path is both a file and a directory: %s", parent)
+			}
+		}
 	}
 	return result, nil
+}
+
+func expandMappings(spec Spec, entries map[string]archiveEntry, home string) ([]InstalledFile, error) {
+	var files []InstalledFile
+	for _, mapping := range spec.Files {
+		if _, ok := entries[mapping.Source]; !ok {
+			return nil, fmt.Errorf("declared archive file is missing: %s", mapping.Source)
+		}
+		files = append(files, InstalledFile{Source: mapping.Source, Target: expandHome(mapping.Target, home)})
+	}
+	for _, dir := range spec.Directories {
+		start := len(files)
+		target := expandHome(dir.Target, home)
+		for source := range entries {
+			if relative, ok := strings.CutPrefix(source, dir.Source+"/"); ok {
+				files = append(files, InstalledFile{
+					Source: source, Directory: dir.Source,
+					Target: filepath.Join(target, filepath.FromSlash(relative)),
+				})
+			}
+		}
+		if len(files) == start {
+			return nil, fmt.Errorf("declared archive directory is missing or empty: %s", dir.Source)
+		}
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].Target < files[j].Target })
+	for i := 1; i < len(files); i++ {
+		if files[i-1].Target == files[i].Target {
+			return nil, fmt.Errorf("duplicate GitHub target: %s", files[i].Target)
+		}
+	}
+	return files, nil
 }
 
 func installFile(target string, contents []byte, mode os.FileMode) error {
@@ -501,16 +521,14 @@ func fileDigest(name string) (string, error) {
 }
 
 func expandHome(value, home string) string {
-	return os.Expand(value, func(name string) string {
-		if name == "HOME" {
-			return home
-		}
-		return os.Getenv(name)
-	})
+	if relative, ok := strings.CutPrefix(value, "$HOME/"); ok {
+		return filepath.Join(home, relative)
+	}
+	return value
 }
 
 func validateSpec(spec Spec) error {
-	if spec.Name == "" || spec.Repo == "" || spec.Ref == "" || spec.Archive == "" || len(spec.Files) == 0 {
+	if spec.Name == "" || spec.Repo == "" || spec.Ref == "" || spec.Archive == "" || len(spec.Files)+len(spec.Directories) == 0 {
 		return errors.New("incomplete GitHub artifact specification")
 	}
 	parts := strings.Split(spec.Repo, "/")
@@ -526,7 +544,7 @@ func validateSpec(spec Spec) error {
 	if spec.Archive != "source" && (strings.Contains(spec.Archive, "/") || strings.Contains(spec.Archive, "\\") || spec.Archive == "." || spec.Archive == "..") {
 		return errors.New("GitHub release asset must be a file name")
 	}
-	for _, file := range spec.Files {
+	for _, file := range slices.Concat(spec.Files, spec.Directories) {
 		if !safeRelativeFile(file.Source) || file.Target == "" {
 			return errors.New("GitHub artifact has an unsafe file mapping")
 		}
@@ -547,8 +565,7 @@ func safeGitHubComponent(value string) bool {
 }
 
 func safeRelativeFile(value string) bool {
-	value = strings.ReplaceAll(value, "\\", "/")
-	if value == "" || strings.HasPrefix(value, "/") {
+	if value == "" || strings.HasPrefix(value, "/") || strings.ContainsAny(value, "\\\x00") {
 		return false
 	}
 	for _, part := range strings.Split(value, "/") {
